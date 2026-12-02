@@ -136,7 +136,7 @@ def test_brickgpt_row_fields():
 def test_run_info_from_name_and_meta(tmp_path):
     run = tmp_path / 'full_subset50_s43'
     run.mkdir()
-    assert run_info(run) == {'setting': 'full', 'prompts': 'subset50', 'seed': 43, 'max_regenerations': 100}
+    assert run_info(run) == {'model': 'brickgpt', 'setting': 'full', 'prompts': 'subset50', 'seed': 43, 'max_regenerations': 100}
     (run / 'run_meta.json').write_text(json.dumps({'flags': '--max_regenerations 7'}))
     assert run_info(run)['max_regenerations'] == 7
 

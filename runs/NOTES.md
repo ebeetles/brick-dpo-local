@@ -220,3 +220,34 @@
 - Table 1: all three columns filled; RS + RB with its actual n and a caption note "partial run, n=24 of 30 (first30)".
   Because Tables 2/4 and Figure 2 take the BrickGPT row/point from the RS+RB run, they now also show the partial
   n=24 run (their captions state the run and n).
+
+## Final phase: eval adapted for dev131, the fresh test and DPO models (Elwin, 2026-12-01)
+
+- Source of team state: Ivan's repo `Ivan-Lok/Brickgpt-dpo` @ 5231a73 (TEAM_UPDATE.md, Dec 1). Freeze Thu 2026-12-03
+  23:59 ET; poster Fri 2026-12-04. Our job: the one-shot fresh-test eval (Thu afternoon).
+- **Prompt sets.** `dev131` = the table + chair prompts of full250 in eval_dataset order. Same 131 ids in the same
+  order as Ivan's dev131 (checked against the SFT rows of his `controller/clip_eval_mac/per_build.jsonl`).
+  `fresh200` = `runs/prompts/fresh200.json`, converted from Ivan's `fresh_test/fresh_test_200.jsonl`
+  (sha256 173e78341f20869cc28cab69d50fed195dae24b9ea3564d6058fb1b7bf9977c2): same ids, order and captions; each
+  `gt_bricks` copied verbatim into `messages[-1].content`. 122 tables / 78 chairs; no overlap with full250.
+- **GT fixture on fresh200** (`runs/gt_fresh200_s42`): 200/200 valid and stable; cross-check MATCH 200/200. GT fill
+  0.324, no GT build is "dense" against itself (sanity check).
+- **Model folders.** Runs of models other than released BrickGPT go in `runs/<model>/<run name>/`. Run sets are
+  keyed `<model>/<setting>_<prompts>`. The midway Table 1 and figures only use released BrickGPT on all-category
+  prompt sets (full250/subsetN/firstN), so DPO runs and dev131/fresh200 runs can never leak into them. After
+  re-running everything, report/tables/*.tex are unchanged and the figures differ only in their PDF creation date.
+- **Fill / dense** (same definitions as Ivan's `dev131_drift.py`): fill = occupied voxels / bounding-box volume;
+  dense = fill > GT fill + 0.1; stable_not_dense = stable and not dense. Check: our GT fill on dev131 = 0.320, the
+  value in TEAM_UPDATE.md.
+- **Gurobi tolerance 1e-6.** Not computed by us: it needs Ivan's `brickrl.stability_tol`, which rewrites upstream's
+  stability function (against our "upstream physics only" rule). We copy his verdicts from the run's `failures.json`
+  (`classify_failures --tols 0 1e-6`) and show the 1e-6 number only if his tol-0 verdict equals our `stable` on every
+  build. On our own builds his extra "connected" requirement changes nothing: no build we call stable has an
+  ungrounded component (checked with our own reimplementation of his connectivity rule on all midway runs).
+- **Cross-run check (dev131 baseline).** On the 131 dev131 prompts, Megha's RS-only run (Kaggle T4) is 23/131 =
+  .176 stable; Ivan's SFT run (EC2) is 18/131 = .137. 96/131 builds have the same brick count; discordant 7 vs 2,
+  exact McNemar p = .18. The 4 same-size disagreements could not be resolved because Ivan's SFT build text is not in
+  his repo (asked).
+- Re-evaluated all midway runs with the new fields: every cross-check still MATCHES (250, 250, 250, 24, 100 rows).
+- Not done yet: final poster tables, CLIP/DINO from Ivan's renders (his `clip_eval/render_all.py` is not in his repo;
+  needs a check against upstream's CLIP definition), DSG (his API keys/code), Wilson vs bootstrap CI choice.

@@ -16,8 +16,17 @@ BRICKGPT_SHA = '59cca62b49363f3a18e01528a327f152df91bfea'  # brickgpt, as locked
 
 # Prompt sets (SPEC §6.2): full250 = upstream eval_dataset.json; subsetN = runs/prompts/subsetN.json (random, seed 0);
 # firstN = the first N prompts of full250 in eval_dataset order (e.g. a pipeline test that stopped early).
-PROMPT_SET_PATTERN = r'full250|subset\d+|first\d+'
+# Final phase: dev131 = the 131 table + chair prompts of full250 (the team's dev set; epochs were picked on it);
+# fresh200 = runs/prompts/fresh200.json, Ivan's one-shot fresh test set (StableText2Brick test split, not in full250).
+PAPER_PROMPT_SETS = r'full250|subset\d+|first\d+'  # all categories, comparable to the paper's Table 1
+PROMPT_SET_PATTERN = rf'{PAPER_PROMPT_SETS}|dev131|fresh200'
 RUN_NAME_PATTERN = rf'(?P<setting>[a-z]+)_(?P<prompts>{PROMPT_SET_PATTERN})_s(?P<seed>\d+)'
+TABLE_CHAIR_CATEGORIES = {'04379243': 'table', '03001627': 'chair'}  # ShapeNet synset ids
+
+# Models. Runs of the released BrickGPT live at runs/{run name}/ (all midway runs). Runs of any other model live at
+# runs/{model}/{run name}/, e.g. runs/prefix_ep2/rs_fresh200_s42; the folder name is the model's name in the tables.
+DEFAULT_MODEL = 'brickgpt'
+MODEL_DIR_PATTERN = r'[a-z0-9][a-z0-9_]*'
 
 WORLD_DIM = 20
 DEFAULT_SEED = 42

@@ -87,3 +87,16 @@ def voxel_iou(a: BrickStructure, b: BrickStructure) -> float | None:
     if union == 0:
         return None
     return float(np.logical_and(a_occ, b_occ).sum() / union)
+
+
+def fill(build: BrickStructure) -> float | None:
+    """Solidity: occupied voxels / volume of the occupied voxels' bounding box (1.0 = a solid block). None if empty.
+
+    Same definition as the team's density check (Ivan's dev131_drift.py `fill`), so numbers are comparable.
+    """
+    occ = occupied(build)
+    if not occ.any():
+        return None
+    xs, ys, zs = np.nonzero(occ)
+    box = (np.ptp(xs) + 1) * (np.ptp(ys) + 1) * (np.ptp(zs) + 1)
+    return float(occ.sum() / box)

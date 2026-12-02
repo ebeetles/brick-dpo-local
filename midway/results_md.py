@@ -5,10 +5,11 @@ For each run set: provenance, whether it is reportable, and every metric with it
 
 Run:  make report   (last step)
 """
+import re
 from datetime import datetime
 
 from midway.aggregate import load_aggregate, primary_run_set
-from midway.config import BOOTSTRAP_N, PAPER_TABLE1, RUNS_DIR, SETTINGS
+from midway.config import BOOTSTRAP_N, DEFAULT_MODEL, PAPER_PROMPT_SETS, PAPER_TABLE1, RUNS_DIR, SETTINGS
 
 # (label, metric name, scale, decimals)
 ROWS = [
@@ -26,7 +27,12 @@ ROWS = [
     ('Height in layers (mean)', 'height', 1, 2),
     ('Footprint in cells (mean)', 'footprint', 1, 1),
     ('% 1x1 bricks (mean)', 'frac_1x1', 100, 1),
+    ('Fill: voxels / bounding-box volume (mean; GT fill shown in the gt run set)', 'fill', 1, 3),
+    ('% dense (fill > GT fill + 0.1)', 'dense', 100, 1),
+    ('% stable and not dense', 'stable_not_dense', 100, 1),
     ('% hit rollback limit and unstable', 'hit_rb_limit', 100, 1),
+    ("% stable at Gurobi tol 1e-6 (Ivan's labels; shown only if his tol-0 labels match ours)",
+     'stable_tol1e6_ivan', 100, 1),
 ]
 
 
@@ -43,10 +49,18 @@ def metric_row(label: str, ci: dict, paper, scale: float, decimals: int) -> str:
     return f'| {label} | {ours} | {interval} | {ci["n"]} | {paper_txt} | {gap} |'
 
 
+def comparable_to_paper(rs: dict) -> bool:
+    """Released BrickGPT on the paper's all-category prompts: the only runs the paper's Table 1 numbers apply to."""
+    return rs.get('model', DEFAULT_MODEL) == DEFAULT_MODEL and bool(re.fullmatch(PAPER_PROMPT_SETS, rs['prompts'] or ''))
+
+
 def table_use(name: str, rs: dict, agg: dict) -> str:
     """Whether this run set feeds the tables/figures, and if not, why."""
     if not rs['reportable']:
         return f'**NO: excluded from tables and figures.** Reason: {rs["status"]}'
+    if not comparable_to_paper(rs):
+        return (f'final-phase run (model {rs.get("model", DEFAULT_MODEL)}, prompt set {rs["prompts"]}): '
+                f'not in the midway tables; final tables pending')
     if rs['setting'] not in SETTINGS or rs['setting'] == 'gt':
         return 'reference only (ground truth: Figure 3 and this digest)'
     chosen = primary_run_set(agg, rs['setting'])
@@ -60,7 +74,7 @@ def run_set_section(name: str, rs: dict, agg: dict) -> list[str]:
     label = SETTINGS.get(rs['setting'], {}).get('label', rs['setting'])
     n = f'{rs["n_prompts"]} prompts' + (' (**partial run**)' if rs['partial'] else '')
     reasons = ', '.join(f'{k}: {v}' for k, v in sorted(rs.get('invalid_reasons', {}).items())) or 'none'
-    lines = [f'## {name}: {label}', '',
+    lines = [f'## {name}: {label}' + ('' if rs.get('model', DEFAULT_MODEL) == DEFAULT_MODEL else f' ({rs["model"]})'), '',
              f'- In tables: {table_use(name, rs, agg)}',
              f'- Cross-check: {rs["status"]}',
              f'- Runs: {", ".join(rs["runs"])}; prompt set {rs["prompts"]}; n = {n}; {rs["n_records"]} records; '
@@ -71,9 +85,15 @@ def run_set_section(name: str, rs: dict, agg: dict) -> list[str]:
              f'- Rows left out of the upstream cross-check (upstream would crash; counted invalid): '
              f'{rs.get("n_cross_check_excluded", 0)}', '',
              '| Metric | Ours | 95% CI | n | Paper | Ours - paper |', '|---|---|---|---|---|---|']
-    paper = PAPER_TABLE1.get(rs['setting'], {})
+    paper = PAPER_TABLE1.get(rs['setting'], {}) if comparable_to_paper(rs) else {}  # paper is all-category BrickGPT
     rollback_off = SETTINGS.get(rs['setting'], {}).get('max_regenerations') == 0
     for row_label, metric, scale, decimals in ROWS:
+        if metric == 'stable_tol1e6_ivan' and not (rs.get('tolerance_check') or {}).get('ok'):
+            check = rs.get('tolerance_check') or {}
+            why = ('no failures.json from Ivan' if not check.get('n_labeled')
+                   else f'his tol-0 labels disagree with ours on {check["n_disagree"]}/{check["n_labeled"]} builds')
+            lines.append(f'| {row_label} | not shown ({why}) | n/a | n/a | n/a | n/a |')
+            continue
         if metric in ('rollbacks_median', 'hit_rb_limit') and rollback_off:
             lines.append(f'| {row_label} | n/a (RB off) | n/a | n/a | n/a | n/a |')
             continue
@@ -88,7 +108,7 @@ def attention_lines(agg: dict) -> list[str]:
     items += [f'- **NOT EVALUATED: {d}** has generation output but no per_sample.jsonl (run `make eval RUN={d}`)'
               for d in agg.get('unevaluated', [])]
     items += [f'- **UNRECOGNIZED: {d}** was evaluated but its setting/prompt set is unknown '
-              f'(name it {{setting}}_{{prompts}}_s{{seed}})' for d in agg.get('unrecognized', [])]
+              f'(name it {{setting}}_{{prompts}}_s{{seed}}, inside runs/ or runs/<model>/)' for d in agg.get('unrecognized', [])]
     items += [f'- {name}: partial run, n = {rs["n_prompts"]} prompts; tables show this n'
               for name, rs in agg['run_sets'].items() if rs['partial']]
     items += [f'- {name}: {rs["n_cross_check_excluded"]} rows left out of the upstream cross-check (upstream would '
@@ -106,7 +126,8 @@ def main() -> None:
              'Stability: raw (1 - stress); upstream caps stress at 1, so raw equals clipped. '
              f'CIs: 95% percentile bootstrap, {BOOTSTRAP_N:,} resamples over the n prompts actually evaluated '
              '(seeds of a prompt kept together). Rates are over all evaluated prompts; stability/CLIP/DINO over valid '
-             'builds; shape stats over all parsed builds. Paper values: BrickGPT paper Table 1 (n/r = not reported). '
+             'builds; shape stats over all parsed builds. Paper values: BrickGPT paper Table 1 (n/r = not reported), shown only for '
+             'released BrickGPT on all-category prompt sets (not for dev131/fresh200 or other models). '
              '"pending" = no data. CLIP/DINO are not computed for the midway (see runs/NOTES.md).', '']
     lines += attention_lines(agg)
     for name, rs in sorted(agg['run_sets'].items()):

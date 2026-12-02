@@ -15,6 +15,7 @@ Then send the whole folder (zip it, including `generations/`). Elwin drops it in
 ```
 runs/
   {setting}_{prompts}_s{seed}/          e.g. rs_full250_s42, norsnorb_full250_s42, full_subset50_s42
+  {model}/{setting}_{prompts}_s{seed}/  any model other than released BrickGPT, e.g. prefix_ep2/rs_fresh200_s42
     generated_dataset.json              upstream's output; written only when every prompt has finished
     generations/{object_id}.json        upstream's per-prompt cache; ALWAYS include it (lets us read unfinished runs)
     run_meta.json                       recommended (GPU, timing, flags)
@@ -87,6 +88,34 @@ Use `null` for anything you don't know; never guess. Two optional control fields
   Tables label its n as partial.
 - `"exclude_from_tables": "<reason>"`: evaluate and cross-check the run, but keep it out of tables and figures
   (e.g. a pipeline test). The reason is printed in `make report` and at the top of RESULTS.md.
+
+## Final phase: DPO models, dev131 and the fresh test (added 2026-12-01)
+
+**Folders.** Released BrickGPT (the SFT model) stays directly in `runs/`, e.g. `runs/rs_fresh200_s42`. Every other
+model gets a folder named after it: `runs/<model>/<run name>/`, e.g. `runs/prefix_ep2/rs_fresh200_s42`,
+`runs/prefix_ep4/rs_dev131_s42`. The model folder name (lowercase, digits, `_`) is the model's name in the tables.
+The run name rules above are unchanged; DPO evals with RS on and rollback off are setting `rs`.
+
+**Prompt sets.**
+
+| `prompts` | what | file to pass as `--eval` |
+|---|---|---|
+| `dev131` | the 131 table + chair prompts of full250, in eval_dataset order | Ivan's `data/eval_tablechair.json` (same 131 ids, same order; checked 2026-12-01) |
+| `fresh200` | Ivan's fresh test set (122 tables, 78 chairs; none in full250) | `runs/prompts/fresh200.json` (committed; never regenerate) |
+
+`runs/prompts/fresh200.json` is Ivan's `fresh_test/fresh_test_200.jsonl` (sha256 `173e7834…77c2`) converted to
+upstream's schema: same 200 ids in the same order, same captions, and each `gt_bricks` copied verbatim into
+`messages[-1].content`, where eval reads ground truth. Generation uses only `caption`, so either file gives the same builds.
+
+**Also put in the run folder:**
+- `failures.json` from `python -m brickrl.classify_failures --run <dir> --gurobi --tols 0 1e-6 --out <dir>/failures.json`.
+  Eval copies your tol-1e-6 Stable@1 from it, checks that your tol-0 verdict equals ours on every build, and shows
+  the 1e-6 column only if it does.
+- `run_meta.json`. With `--num_shards` > 1, `run_baseline` writes `run_meta_shard{i}.json` instead; please merge them
+  into one `run_meta.json` with `setting`, `prompts`, `seed`, `gpu`, the model path, and the weights sha256 that
+  `dev131_eval.sh` writes to `meta_<host>.json`. Use `"setting": "full"` (not `rsrb`) for rollback-on runs.
+
+Then `make check-run RUN=runs/<model>/rs_fresh200_s42` and send the folder, including `generations/`.
 
 ## Setup gotchas (upstream `uv sync` does not work as written)
 

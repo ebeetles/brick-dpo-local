@@ -28,9 +28,11 @@ from pathlib import Path
 
 import numpy as np
 
-from midway.config import REPO_ROOT, RUN_NAME_PATTERN, SETTINGS
-from midway.shapes import (footprint, frac_1x1, height, parse_build, parse_build_checked, sizes_not_in_library,
-                           voxel_iou)
+from midway.config import DEFAULT_MODEL, REPO_ROOT, RUN_NAME_PATTERN, RUNS_DIR, SETTINGS
+from midway.shapes import (fill, footprint, frac_1x1, height, parse_build, parse_build_checked,
+                           sizes_not_in_library, voxel_iou)
+
+DENSE_MARGIN = 0.1  # dense = fill > ground-truth fill + 0.1 (the team's densification guard, TEAM_UPDATE.md)
 
 
 # ---------------------------------------------------------------- stability (upstream physics)
@@ -101,6 +103,11 @@ def evaluate_row(row: dict, setting: str | None, seed: int | None, max_regenerat
     height           top layer index + 1.   footprint: occupied (x, y) cells, top-down.
     frac_1x1         share of bricks that are 1x1.
     voxel_iou_gt     IoU of 20^3 occupancy vs the prompt's ground-truth build (messages[-1]['content']).
+    fill / gt_fill   shapes.fill of the build / of its ground truth (occupied voxels / bounding-box volume).
+    dense            fill > gt_fill + DENSE_MARGIN (a build much more solid than its ground truth). None if either
+                     fill is undefined.
+    stable_not_dense stable and not dense (the team's check that a stability gain is not only densification).
+                     False for any unstable build; None for a stable build whose `dense` is undefined.
     generation_time  seconds, copied from the run.
     n_regenerations  rollbacks used, copied (None if the run did not record it).
     n_rejections     total count over `rejection_reasons` (None if not recorded).
@@ -122,10 +129,16 @@ def evaluate_row(row: dict, setting: str | None, seed: int | None, max_regenerat
         'footprint': footprint(build) if build is not None else None,
         'frac_1x1': frac_1x1(build) if build is not None else None,
         'voxel_iou_gt': voxel_iou(build, gt_build) if build is not None and gt_build is not None else None,
+        'fill': fill(build) if build is not None else None,
+        'gt_fill': fill(gt_build) if gt_build is not None else None,
         'generation_time': row.get('generation_time'),
         'n_regenerations': row.get('n_regenerations'),
         'n_rejections': sum(row['rejection_reasons'].values()) if row.get('rejection_reasons') is not None else None,
     }
+    both_fills = record['fill'] is not None and record['gt_fill'] is not None
+    record['dense'] = record['fill'] > record['gt_fill'] + DENSE_MARGIN if both_fills else None
+    record['stable_not_dense'] = (None if record['stable'] and record['dense'] is None
+                                  else record['stable'] and not record['dense'])
     if record['n_regenerations'] is None or not max_regenerations:
         record['hit_rb_limit'] = None
     else:
@@ -151,6 +164,25 @@ def attach_clip_dino(records: list[dict], run_dir: Path) -> None:
         r['dino'] = dino.get(key) if r['valid'] else None
 
 
+def attach_ivan_tolerance(records: list[dict], run_dir: Path) -> None:
+    """Add Ivan's Stable@1 verdicts at Gurobi residual tolerance 0 and 1e-6, if the run folder has his failures.json.
+
+    We do not compute the 1e-6 verdict ourselves: it needs Ivan's brickrl.stability_tol, which rewrites upstream's
+    stability function, and our rule is to use upstream physics unchanged. Instead we copy his labels, clearly marked
+    as his, and check them: his tol-0 verdict must equal our `stable` on every build (aggregate counts disagreements;
+    tables show his 1e-6 number only if there are none).
+
+    stable_tol0_ivan    failures.json builds[...]['stable@0']      (None if the file or the row is missing)
+    stable_tol1e6_ivan  failures.json builds[...]['stable@1e-06']  (connected and Gurobi residual <= 1e-6)
+    """
+    path = run_dir / 'failures.json'
+    builds = {b['object_id']: b for b in json.loads(path.read_text())['builds']} if path.exists() else {}
+    for r in records:
+        b = builds.get(r['object_id'], {})
+        r['stable_tol0_ivan'] = b.get('stable@0')
+        r['stable_tol1e6_ivan'] = b.get('stable@1e-06')
+
+
 # ---------------------------------------------------------------- run-level inputs
 
 def load_generated(run_dir: Path) -> tuple[list[dict], Path]:
@@ -166,10 +198,16 @@ def load_generated(run_dir: Path) -> tuple[list[dict], Path]:
     raise FileNotFoundError(f'No generated_dataset.json or generations/ in {run_dir}')
 
 
-def run_info(run_dir: Path) -> dict:
-    """Setting, prompt set, seed, max_regenerations for a run.
+def run_model(run_dir: Path, runs_dir: Path = RUNS_DIR) -> str:
+    """Model of a run: '{model}' for runs/{model}/{run name}/, DEFAULT_MODEL (released BrickGPT) for runs/{run name}/."""
+    return run_dir.parent.name if run_dir.parent.parent.resolve() == runs_dir.resolve() else DEFAULT_MODEL
 
-    Read from run_meta.json when present; otherwise parsed from the run name `{setting}_{prompts}_s{seed}`.
+
+def run_info(run_dir: Path, runs_dir: Path = RUNS_DIR) -> dict:
+    """Model, setting, prompt set, seed, max_regenerations for a run.
+
+    model: from the folder (see run_model). The rest is read from run_meta.json when present; otherwise parsed from
+    the run name `{setting}_{prompts}_s{seed}`.
     max_regenerations: run_meta field, else `--max_regenerations N` in its flags, else the setting's default.
     """
     meta_path = run_dir / 'run_meta.json'
@@ -188,6 +226,7 @@ def run_info(run_dir: Path) -> dict:
         elif setting in SETTINGS:
             max_regen = SETTINGS[setting]['max_regenerations']
     return {
+        'model': run_model(run_dir, runs_dir),
         'setting': setting,
         'prompts': meta.get('prompts', meta.get('prompt_set', from_name.get('prompts'))),
         'seed': int(seed) if seed is not None else None,
@@ -317,6 +356,7 @@ def main() -> int:
     with mp.Pool(args.workers) as pool:  # Gurobi is CPU-bound; one build per task, results kept in order
         records = pool.map(evaluate, rows, chunksize=1)
     attach_clip_dino(records, args.run)
+    attach_ivan_tolerance(records, args.run)
 
     out_path = args.run / 'per_sample.jsonl'
     out_path.write_text(''.join(json.dumps(r) + '\n' for r in records))

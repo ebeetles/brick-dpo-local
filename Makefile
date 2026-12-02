@@ -57,10 +57,11 @@ PREVIEW_SEED ?= 0
 preview-builds:
 	$(PY) -m midway.preview_builds --run $(RUN) --n $(N) --seed $(PREVIEW_SEED)
 
-# Evaluate every run dir whose generation output (generated_dataset.json, or generations/ for an unfinished run)
-# is newer than its per_sample.jsonl. A failed eval does not stop the report: the run is listed as EXCLUDED instead.
+# Evaluate every run dir (runs/<run>/ and runs/<model>/<run>/) whose generation output (generated_dataset.json, or
+# generations/ for an unfinished run) is newer than its per_sample.jsonl. A failed eval does not stop the report:
+# the run is listed as EXCLUDED instead.
 eval-new:
-	@failed=""; for d in runs/*/; do d=$${d%/}; \
+	@failed=""; for d in runs/*/ runs/*/*_s[0-9]*/; do d=$${d%/}; \
 	  src=$$d/generated_dataset.json; [ -f $$src ] || src=$$d/generations; \
 	  if [ -e $$src ] && [ ! $$d/per_sample.jsonl -nt $$src ]; then \
 	    $(MAKE) --no-print-directory eval RUN=$$d || failed="$$failed $$d"; fi; done; \

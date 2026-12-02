@@ -1,6 +1,7 @@
 """Aggregate every evaluated run into runs/aggregate.json (SPEC §6.5).
 
-A *run set* is all runs with the same setting and prompt set, e.g. rs_full250 = runs/rs_full250_s42 (+ s43, ...).
+A *run set* is all runs of one model with the same setting and prompt set, e.g. rs_full250 = runs/rs_full250_s42
+(+ s43, ...) for the released BrickGPT, or prefix_ep2/rs_fresh200 = runs/prefix_ep2/rs_fresh200_s42 for another model.
 Each metric is a mean (or median) with a 95% cluster-bootstrap CI over prompts (seeds of one prompt stay together).
 
 A run set is *reportable* (allowed into tables/figures) only if every run in it passed the cross-check against
@@ -16,8 +17,9 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from midway.config import REPO_ROOT, RUNS_DIR, STABILITY_CONVENTION
-from midway.per_sample_eval import attach_clip_dino, run_info
+from midway.config import (DEFAULT_MODEL, PAPER_PROMPT_SETS, REPO_ROOT, RUN_NAME_PATTERN, RUNS_DIR,
+                           STABILITY_CONVENTION)
+from midway.per_sample_eval import attach_clip_dino, attach_ivan_tolerance, run_info
 from midway.stats import cluster_bootstrap_ci
 
 # (aggregate name, per-sample field, statistic). Over-valid-only metrics need no filter here:
@@ -37,15 +39,28 @@ METRICS = [
     ('height', 'height', 'mean'),
     ('footprint', 'footprint', 'mean'),
     ('frac_1x1', 'frac_1x1', 'mean'),
+    ('fill', 'fill', 'mean'),                                   # solidity: voxels / bounding-box volume
+    ('dense', 'dense', 'mean'),                                 # % builds with fill > GT fill + 0.1
+    ('stable_not_dense', 'stable_not_dense', 'mean'),           # % stable and not dense (over all prompts)
     ('hit_rb_limit', 'hit_rb_limit', 'mean'),
+    ('stable_tol1e6_ivan', 'stable_tol1e6_ivan', 'mean'),       # Ivan's Stable@1 at tol 1e-6 (his labels, checked)
 ]
 
 
 def load_records(run_dir: Path) -> list[dict]:
-    """per_sample.jsonl of one run, with CLIP/DINO joined if upstream has produced them."""
+    """per_sample.jsonl of one run, with CLIP/DINO and Ivan's tolerance labels joined where they exist."""
     records = [json.loads(line) for line in (run_dir / 'per_sample.jsonl').read_text().splitlines()]
     attach_clip_dino(records, run_dir)
+    attach_ivan_tolerance(records, run_dir)
     return records
+
+
+def tolerance_check(records: list[dict]) -> dict:
+    """How Ivan's tol-0 labels compare with our `stable`. His tol-1e-6 column is trusted only if n_disagree == 0."""
+    labeled = [r for r in records if r.get('stable_tol0_ivan') is not None]
+    disagree = [r['object_id'] for r in labeled if bool(r['stable_tol0_ivan']) != bool(r['stable'])]
+    return {'n_labeled': len(labeled), 'n_disagree': len(disagree), 'disagree': disagree[:20],
+            'ok': bool(labeled) and not disagree and len(labeled) == len(records)}
 
 
 def run_source(run_dir: Path) -> Path | None:
@@ -86,8 +101,8 @@ def run_status(run_dir: Path) -> tuple[bool, str]:
 
 
 def expected_n(prompts: str | None) -> int | None:
-    """Number of prompts in a prompt set: full250 -> 250, subsetN -> N."""
-    match = re.fullmatch(r'(?:full|subset|first)(\d+)', prompts or '')
+    """Number of prompts in a prompt set: full250 -> 250, subsetN -> N, dev131 -> 131, fresh200 -> 200."""
+    match = re.fullmatch(r'(?:full|subset|first|dev|fresh)(\d+)', prompts or '')
     return int(match.group(1)) if match else None
 
 
@@ -101,24 +116,44 @@ def summarize(records: list[dict]) -> dict:
     return result
 
 
+def run_dirs_in(runs_dir: Path = RUNS_DIR) -> list[Path]:
+    """Every candidate run dir: runs/<anything>/ (released BrickGPT) and runs/<model>/<run name>/ (other models).
+
+    Inside a model folder only names matching {setting}_{prompts}_s{seed} count, so a run's own subfolders
+    (cross_check/, generations/, renders/) are never mistaken for runs.
+    """
+    top = [d for d in sorted(runs_dir.iterdir()) if d.is_dir()]
+    nested = [d for parent in top for d in sorted(parent.iterdir())
+              if d.is_dir() and re.fullmatch(RUN_NAME_PATTERN, d.name)]
+    return top + nested
+
+
+def run_set_key(info: dict) -> str:
+    """'{setting}_{prompts}' for the released BrickGPT (the midway names), '{model}/{setting}_{prompts}' otherwise."""
+    name = f'{info["setting"]}_{info["prompts"]}'
+    return name if info['model'] == DEFAULT_MODEL else f'{info["model"]}/{name}'
+
+
 def find_runs(runs_dir: Path = RUNS_DIR) -> tuple[dict[str, list[Path]], list[str]]:
-    """Group evaluated run dirs into run sets keyed '{setting}_{prompts}'.
+    """Group evaluated run dirs into run sets keyed by run_set_key.
 
     Also returns the evaluated dirs whose setting/prompt set cannot be identified (reported loudly, never dropped silently).
     """
     run_sets, unrecognized = defaultdict(list), []
-    for per_sample in sorted(runs_dir.glob('*/per_sample.jsonl')):
-        info = run_info(per_sample.parent)
-        if info['setting'] is None or info['prompts'] is None:
-            unrecognized.append(f'runs/{per_sample.parent.name}')
+    for run_dir in run_dirs_in(runs_dir):
+        if not (run_dir / 'per_sample.jsonl').exists():
             continue
-        run_sets[f'{info["setting"]}_{info["prompts"]}'].append(per_sample.parent)
+        info = run_info(run_dir, runs_dir)
+        if info['setting'] is None or info['prompts'] is None:
+            unrecognized.append(str(run_dir.relative_to(runs_dir.parent)))
+            continue
+        run_sets[run_set_key(info)].append(run_dir)
     return run_sets, unrecognized
 
 
-def aggregate_run_set(run_dirs: list[Path]) -> dict:
+def aggregate_run_set(run_dirs: list[Path], runs_dir: Path = RUNS_DIR) -> dict:
     """Summary of one run set: identity, provenance, reportable flag, metrics."""
-    info = run_info(run_dirs[0])
+    info = run_info(run_dirs[0], runs_dir)
     records = [r for d in run_dirs for r in load_records(d)]
     statuses = [run_status(d) for d in run_dirs]
     metas = [run_meta(d) for d in run_dirs]
@@ -127,6 +162,7 @@ def aggregate_run_set(run_dirs: list[Path]) -> dict:
     gpus = sorted({m.get('gpu') or m.get('gpu_name') for m in metas} - {None})
     n_prompts = len({r['object_id'] for r in records})
     return {
+        'model': info['model'],
         'setting': info['setting'],
         'prompts': info['prompts'],
         'seeds': sorted({run_info(d)['seed'] for d in run_dirs} - {None}),
@@ -142,15 +178,23 @@ def aggregate_run_set(run_dirs: list[Path]) -> dict:
         'n_cross_check_excluded': sum(c.get('n_excluded', 0) for c in checks),
         'n_brick_type_only': sum(bool(r.get('valid_upstream')) and not r['valid'] for r in records),
         'gpu': ', '.join(gpus) if gpus else None,
+        'tolerance_check': tolerance_check(records),
         'reportable': all(ok for ok, _ in statuses),
         'status': '; '.join(f'{d.name}: {why}' for d, (_, why) in zip(run_dirs, statuses)),
         'metrics': summarize(records),
     }
 
 
-def primary_run_set(agg: dict, setting: str) -> dict | None:
-    """The reportable run set used for `setting` in tables/figures: full250 if present, else the largest subset."""
-    candidates = [rs for rs in agg['run_sets'].values() if rs['setting'] == setting and rs['reportable']]
+def primary_run_set(agg: dict, setting: str, model: str = DEFAULT_MODEL,
+                    prompt_sets: str = PAPER_PROMPT_SETS) -> dict | None:
+    """The reportable run set used for `setting` in tables/figures: full250 if present, else the largest subset.
+
+    Only runs of `model` on prompt sets matching `prompt_sets` count. The default (released BrickGPT on the paper's
+    all-category prompts) is what the midway Table 1 compares with the paper; dev131/fresh200 runs never enter it.
+    """
+    candidates = [rs for rs in agg['run_sets'].values()
+                  if rs['setting'] == setting and rs['reportable'] and rs.get('model', DEFAULT_MODEL) == model
+                  and re.fullmatch(prompt_sets, rs['prompts'] or '')]
     if not candidates:
         return None
     return max(candidates, key=lambda rs: (rs['prompts'] == 'full250', rs['n_prompts']))
@@ -162,16 +206,16 @@ def load_aggregate(path: Path = RUNS_DIR / 'aggregate.json') -> dict:
 
 def unevaluated_run_dirs(runs_dir: Path = RUNS_DIR) -> list[str]:
     """Run dirs with generation output but no per_sample.jsonl: never evaluated (or eval crashed)."""
-    return sorted(f'runs/{d.name}' for d in runs_dir.iterdir()
-                  if d.is_dir() and run_source(d) is not None and not (d / 'per_sample.jsonl').exists())
+    return sorted(str(d.relative_to(runs_dir.parent)) for d in run_dirs_in(runs_dir)
+                  if run_source(d) is not None and not (d / 'per_sample.jsonl').exists())
 
 
 def print_loud_warnings(agg: dict) -> None:
     """Make every exclusion impossible to miss in `make report` output."""
     problems = [f'{name}: {rs["status"]}' for name, rs in agg['run_sets'].items() if not rs['reportable']]
     problems += [f'{d}: has generation output but was never evaluated (make eval RUN={d})' for d in agg['unevaluated']]
-    problems += [f'{d}: evaluated, but setting/prompt set unknown (name it {{setting}}_{{prompts}}_s{{seed}})'
-                 for d in agg['unrecognized']]
+    problems += [f'{d}: evaluated, but setting/prompt set unknown (name it {{setting}}_{{prompts}}_s{{seed}}, '
+                 f'inside runs/ or runs/<model>/)' for d in agg['unrecognized']]
     if problems:
         bar = '!' * 100
         print(f'{bar}\nEXCLUDED FROM TABLES AND FIGURES:')
@@ -179,6 +223,10 @@ def print_loud_warnings(agg: dict) -> None:
             print(f'  {line}')
         print(bar)
     for name, rs in agg['run_sets'].items():
+        check = rs.get('tolerance_check') or {}
+        if check.get('n_labeled') and not check['ok']:
+            print(f'!!! {name}: Ivan\'s tol-0 labels disagree with ours on {check["n_disagree"]} of '
+                  f'{check["n_labeled"]} builds (or cover only part of the run): his tol-1e-6 column is NOT shown.')
         if rs['partial']:
             print(f'NOTE {name}: partial run, n={rs["n_prompts"]} prompts (tables show this n).')
         if rs['n_cross_check_excluded']:

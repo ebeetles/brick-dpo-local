@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-from midway.config import PROMPT_SET_PATTERN, RUN_NAME_PATTERN, SETTINGS
+from midway.config import DEFAULT_MODEL, MODEL_DIR_PATTERN, PROMPT_SET_PATTERN, RUN_NAME_PATTERN, RUNS_DIR, SETTINGS
 from midway.make_subset import load_prompts
 from midway.shapes import parse_build_checked, sizes_not_in_library
 
@@ -25,6 +25,18 @@ BRICKGPT_SETTINGS = ('norsnorb', 'rs', 'full')
 
 def examples(ids: list) -> str:
     return ', '.join(map(str, ids[:3])) + (' ...' if len(ids) > 3 else '')
+
+
+def check_model_folder(run_dir: Path, runs_dir: Path = RUNS_DIR) -> list:
+    """A run inside runs/<model>/ needs a valid model folder name; released-BrickGPT runs stay at runs/<run name>/."""
+    if run_dir.parent.parent.resolve() != runs_dir.resolve():
+        return [(OK, f'model: {DEFAULT_MODEL} (released BrickGPT; run is directly in runs/)')]
+    model = run_dir.parent.name
+    if model == DEFAULT_MODEL:
+        return [(ERROR, f'released-BrickGPT runs go directly in runs/ (runs/{run_dir.name}), not runs/{model}/')]
+    if not re.fullmatch(MODEL_DIR_PATTERN, model):
+        return [(ERROR, f'model folder {model!r} must be lowercase letters, digits and underscores, e.g. prefix_ep2')]
+    return [(OK, f'model: {model} (from the folder runs/{model}/)')]
 
 
 def check_name(run_dir: Path, meta: dict) -> tuple[list, dict]:
@@ -84,7 +96,7 @@ def check_rows(rows: list, info: dict) -> list:
     try:
         prompt_ids = {p['object_id'] for p in load_prompts(info['prompts'])}
     except (FileNotFoundError, ValueError):
-        return findings + [(ERROR, f'prompt set {info["prompts"]!r} not found (subsets live in runs/prompts/)')]
+        return findings + [(ERROR, f'prompt set {info["prompts"]!r} not found (subsets and fresh200 live in runs/prompts/)')]
     unknown = [i for i in ids if i not in prompt_ids]
     if unknown:
         findings.append((ERROR, f'{len(unknown)} object_ids are not in prompt set {info["prompts"]}: {examples(unknown)}'))
@@ -168,7 +180,7 @@ def check_run(run_dir: Path) -> list:
         return [(ERROR, f'{run_dir} is not a directory')]
     meta_findings, meta = check_meta(run_dir)
     name_findings, info = check_name(run_dir, meta)
-    findings = name_findings + meta_findings
+    findings = check_model_folder(run_dir) + name_findings + meta_findings
     load_findings, rows = load_rows(run_dir)
     findings += load_findings
     if rows is not None and info:
