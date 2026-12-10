@@ -11,3 +11,12 @@ report/*.fls
 report/*.fdb_latexmk
 incoming/
 .DS_Store
+
+# Never commit secrets, weights or data (course upload: code only)
+*.lic
+.env
+.env.*
+*.safetensors
+*.bin
+*.pt
+*.jsonl
